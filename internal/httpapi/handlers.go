@@ -27,6 +27,7 @@ type statusView struct {
 	UptimeSeconds  int64  `json:"uptime_seconds"`
 	TrackedDevices int    `json:"tracked_devices"`
 	Alerts         int    `json:"alerts"`
+	TriggeredPorts int    `json:"triggered_ports"`
 	ActiveBans     int    `json:"active_bans"`
 	FullBanned     int    `json:"full_banned"`
 	UPnPBlocked    int    `json:"upnp_blocked"`
@@ -37,7 +38,7 @@ type statusView struct {
 func (s *Server) handleStatus(w *minihttp.Response, _ *minihttp.Request) {
 	v := statusView{Status: "ok", UptimeSeconds: s.uptimeSeconds()}
 	if s.det != nil {
-		v.TrackedDevices, v.Alerts = s.det.Counts()
+		v.TrackedDevices, v.Alerts, v.TriggeredPorts = s.det.Counts()
 	}
 	if blk := s.blk.Load(); blk != nil {
 		// /status 只需要计数：不要为此构造完整封禁快照（复制条目 + 多次排序）。
@@ -92,6 +93,7 @@ type deviceSummaryView struct {
 type devicesView struct {
 	TrackedDevices int                 `json:"tracked_devices"`
 	Alerts         int                 `json:"alerts"`
+	TriggeredPorts int                 `json:"triggered_ports"`
 	PortEvictions  int64               `json:"port_evictions"`
 	PortDrops      int64               `json:"port_drops"`
 	Devices        []deviceSummaryView `json:"devices"`
@@ -134,6 +136,7 @@ func (s *Server) handleDevices(w *minihttp.Response, _ *minihttp.Request) {
 	out := devicesView{
 		TrackedDevices: ov.TrackedDevices,
 		Alerts:         ov.Alerts,
+		TriggeredPorts: ov.TriggeredPorts,
 		PortEvictions:  ov.PortEvictions,
 		PortDrops:      ov.PortDrops,
 		Devices:        make([]deviceSummaryView, 0, len(ov.Devices)),
@@ -462,6 +465,17 @@ func (s *Server) handleUnban(w *minihttp.Response, r *minihttp.Request) {
 	if err != nil && n == 0 {
 		writeJSON(w, minihttp.StatusInternalServerError, errorBody("解封失败："+err.Error()))
 		return
+	}
+	// 手动解封同时结束检测层该端口当前轮次的告警会话：解封后若再次达到阈值，
+	// 会作为新的一次触发（累计触发端口数 +1）重新告警并重新封禁。
+	if n > 0 && s.det != nil {
+		if macAddr, perr := netutil.ParseMAC(req.MAC); perr == nil {
+			protoID := uint8(netutil.ProtoUDP)
+			if proto == "tcp" {
+				protoID = netutil.ProtoTCP
+			}
+			s.det.ResetAlert(macAddr, uint16(*req.Port), protoID)
+		}
 	}
 	resp := struct {
 		Unbanned int    `json:"unbanned"`

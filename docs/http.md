@@ -72,7 +72,7 @@ cors_allowed_origins = ["https://admin.example.com", "http://192.168.1.10:5173"]
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/v1/health` | 存活探测：`{"status":"ok","uptime_seconds":N}` |
-| GET | `/api/v1/status` | 汇总：跟踪设备数、累计告警数、当前封禁条目数、全端口封禁设备数、UPnP 状态 |
+| GET | `/api/v1/status` | 汇总：跟踪设备数、累计告警数、累计触发端口数、当前封禁条目数、全端口封禁设备数、UPnP 状态 |
 | GET | `/api/v1/devices` | 设备级汇总：每设备 IPv4 / IPv6 当前跟踪的端口条目数与封禁条目数（**不含端口明细**） |
 | GET | `/api/v1/device` | 单设备端口明细，可按地址族（v4 / v6）与封禁状态筛选（见下） |
 | GET | `/api/v1/peers` | 按需读取单个端口的对端 IP 列表（见下） |
@@ -107,13 +107,21 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8080/api/v1/status
 状态的条目数，并再按 `udp` / `tcp` 拆分，**不返回端口明细**。端口条目数按地址族分别统计，
 总和与 `[memory] max_ports` 的口径一致。
 
-响应顶层另含两个累计计数：`port_evictions`（因 `[memory] max_ports` 达到上限而提前过期的端口数）
-与 `port_drops`（因上限且无端口可淘汰而丢弃的新端口报文数）；两者均为 0 表示上限尚未生效。
+响应顶层另含累计计数：`alerts`（告警事件数）、`triggered_ports`（累计触发端口数）、
+`port_evictions`（因 `[memory] max_ports` 达到上限而提前过期的端口数）与
+`port_drops`（因上限且无端口可淘汰而丢弃的新端口报文数）；后两者均为 0 表示上限尚未生效。
+
+- `alerts` 与 `triggered_ports` 的区别：**同一端口可以产生多次告警**（首次「疑似产生PCDN行为」+
+  持续期内的每批新增对端各算一次），但**一轮告警期间只算触发一次端口**；端口在「PCDN行为结束」
+  或手动解封后再次达到阈值，才作为新的一次触发计入 `triggered_ports`。
+- 计数单位与告警会话一致：`设备 MAC + 端口 + 协议 + 地址族`；同一端口在 IPv4 / IPv6 上的会话
+  分别计数。
 
 ```json
 {
   "tracked_devices": 1,
   "alerts": 2,
+  "triggered_ports": 1,
   "port_evictions": 0,
   "port_drops": 0,
   "devices": [
@@ -199,6 +207,20 @@ curl -s -H 'Authorization: Bearer <token>' localhost:8080/api/v1/status
 - `limit` 为实际生效值（默认 `device_ip_limit`，且请求值不能超过它），偏移按 `(page-1) × limit` 计算。
 - `device_ip_limit`（默认 200）约束单页返回的 IP 数，避免单次响应构造过大内存。
 - 未跟踪的设备 / 端口返回 404。
+
+### `/api/v1/unban`
+
+手动解封某「设备 + 端口 + 协议」：
+
+```json
+{"mac":"aa:bb:cc:dd:ee:ff","port":40000,"proto":"udp"}
+```
+
+返回 `{"unbanned":N}`（移除的封禁条目数；冲突项会在 `error` 字段给出首个错误）。
+除下发防火墙解封外，还会同时结束检测层该端口当前轮次的告警会话（IPv4 / IPv6 一起重置）：
+
+- 若端口流量仍满足阈值，下一次扫描会重新触发并重新封禁，`triggered_ports` 再 +1；
+- 若不再满足阈值，则保持静默，待条件再次满足时作为新的一轮触发计入 `triggered_ports`。
 
 ### `/dev/memory`
 

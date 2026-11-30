@@ -31,6 +31,8 @@ func checkPort[K peerKey](d *Detector, mac netutil.MAC, key portKey, ps *portSta
 			return
 		}
 		ps.alertStartNano = now.UnixNano()
+		// 累计触发端口数：一轮告警只计一次，持续期内的后续告警不重复计数。
+		d.triggeredPorts++
 		// 只格式化要展示的前 N 个：peer_limit = 0 时对端可能有数万，全量格式化会刷屏。
 		ips, totalPeers := ps.peers.headIPs(alertLogMaxIPs)
 		d.alerts++

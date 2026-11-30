@@ -615,6 +615,86 @@ func TestBlocksAndUnban(t *testing.T) {
 	}
 }
 
+// /status 与 /devices 暴露累计触发端口数并与告警次数区分；手动解封后端口可再次触发、重复计数。
+func TestTriggeredPortsStatusAndUnbanReset(t *testing.T) {
+	logger := testLogger()
+	det := detector.NewDetector(2, time.Minute, 10*time.Minute, nil, logger, false, false, 0, 0)
+	const macStr = "aa:bb:cc:dd:ee:ff"
+	mac, _ := netutil.ParseMAC(macStr)
+	now := time.Now()
+	observePort := func(port uint16, remotes []string, ts time.Time) {
+		for _, r := range remotes {
+			det.Observe(detector.Observation{
+				MAC: mac, IP: netip.MustParseAddr("192.168.1.2"), LocalPort: port,
+				RemoteIP: netip.MustParseAddr(r), Up: true, Proto: netutil.ProtoUDP, Length: 100, TS: ts,
+			})
+		}
+	}
+
+	// 达到阈值触发一次：告警 1 次、触发端口 1 个。
+	observePort(40000, []string{"1.1.1.1", "2.2.2.2"}, now)
+	det.Scan(now)
+
+	fw, err := firewall.NewFirewallWithRunner(
+		config.FirewallConfig{Enabled: true, Backend: "hook", Hook: config.FirewallHookConfig{Cmd: "hook {action} {mac} {ip} {port} {family} {proto}"}},
+		config.FullBanConfig{}, "udp", logger,
+		func(string, ...string) error { return nil },
+	)
+	if err != nil {
+		t.Fatalf("构建防火墙失败：%v", err)
+	}
+	blk := blocker.NewBlocker(fw, logger, false)
+	defer blk.Close()
+	// detector 未绑定 sink，这里手动模拟告警触发的封禁。
+	blk.OnAlertStart(macStr, "192.168.1.2", 40000, "udp")
+	deadline := time.Now().Add(2 * time.Second)
+	for len(blk.Snapshot().Bans) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	srv, err := New(det, blk, config.HTTPConfig{Listen: "127.0.0.1:8080"}, nil, logger)
+	if err != nil {
+		t.Fatalf("构建失败：%v", err)
+	}
+	ts := start(t, srv)
+
+	_, body := ts.do(t, http.MethodGet, "/api/v1/status", "", nil)
+	var st statusView
+	if err := json.Unmarshal(body, &st); err != nil {
+		t.Fatalf("解析 status 失败：%v", err)
+	}
+	if st.Alerts != 1 || st.TriggeredPorts != 1 {
+		t.Fatalf("status 计数不符：alerts=%d triggered_ports=%d", st.Alerts, st.TriggeredPorts)
+	}
+
+	_, body = ts.do(t, http.MethodGet, "/api/v1/devices", "", nil)
+	var dv devicesView
+	if err := json.Unmarshal(body, &dv); err != nil {
+		t.Fatalf("解析 devices 失败：%v", err)
+	}
+	if dv.Alerts != 1 || dv.TriggeredPorts != 1 {
+		t.Fatalf("devices 计数不符：alerts=%d triggered_ports=%d", dv.Alerts, dv.TriggeredPorts)
+	}
+
+	// 手动解封：结束检测层本轮告警会话；对端仍在窗口内，再次扫描会作为新的一次触发。
+	if code, _ := ts.do(t, http.MethodPost, "/api/v1/unban",
+		`{"mac":"`+macStr+`","port":40000,"proto":"udp"}`, nil); code != http.StatusOK {
+		t.Fatalf("unban 状态码 %d", code)
+	}
+	det.Scan(now.Add(time.Second))
+	if _, alerts, ports := det.Counts(); alerts != 2 || ports != 2 {
+		t.Fatalf("解封后再次触发应 alerts=2 ports=2，got alerts=%d ports=%d", alerts, ports)
+	}
+
+	_, body = ts.do(t, http.MethodGet, "/api/v1/status", "", nil)
+	if err := json.Unmarshal(body, &st); err != nil {
+		t.Fatalf("解析 status 失败：%v", err)
+	}
+	if st.Alerts != 2 || st.TriggeredPorts != 2 {
+		t.Fatalf("解封后 status 计数不符：alerts=%d triggered_ports=%d", st.Alerts, st.TriggeredPorts)
+	}
+}
+
 // 路由语义：未知路径 404、方法不允许 405（带 Allow 头）、HEAD 只回头、坏 JSON 400。
 func TestRouting(t *testing.T) {
 	logger := testLogger()

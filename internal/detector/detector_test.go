@@ -177,6 +177,49 @@ func TestAlertInitialThenContinuous(t *testing.T) {
 	}
 }
 
+// 累计触发端口数：同一端口一轮告警只计一次（持续期内的多次告警不重复计数），
+// 手动解封（ResetAlert）后再次触发才计为新的一次；不同端口独立计数。
+func TestTriggeredPortsCountOncePerCycle(t *testing.T) {
+	const mac, ip, port = "aa:bb:cc:dd:ee:ff", "192.168.1.100", uint16(40000)
+
+	d, _ := newTestDetector(3, time.Minute, 10*time.Minute)
+	base := time.Now()
+
+	observePeers(d, mac, ip, port, []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"}, base)
+	d.Scan(base)
+	if _, alerts, ports := d.Counts(); alerts != 1 || ports != 1 {
+		t.Fatalf("首次触发后应 alerts=1 ports=1，got alerts=%d ports=%d", alerts, ports)
+	}
+	if ov := d.Overview(); ov.TriggeredPorts != 1 {
+		t.Fatalf("Overview 的触发端口数应为 1，got %d", ov.TriggeredPorts)
+	}
+
+	// 持续期内出现新对端：告警次数继续增长，触发端口数保持不变。
+	later := base.Add(5 * time.Second)
+	observePeers(d, mac, ip, port, []string{"4.4.4.4"}, later)
+	d.Scan(later)
+	if _, alerts, ports := d.Counts(); alerts != 2 || ports != 1 {
+		t.Fatalf("持续告警应只增加告警次数，got alerts=%d ports=%d", alerts, ports)
+	}
+
+	// 手动解封 -> 结束本轮；对端仍在窗口内，下一次扫描再次触发，计为新的一次。
+	m, _ := netutil.ParseMAC(mac)
+	d.ResetAlert(m, port, netutil.ProtoUDP)
+	retrigger := later.Add(time.Second)
+	d.Scan(retrigger)
+	if _, alerts, ports := d.Counts(); alerts != 3 || ports != 2 {
+		t.Fatalf("解封后再次触发应 ports=2，got alerts=%d ports=%d", alerts, ports)
+	}
+
+	// 不同端口独立计数。
+	other := retrigger.Add(time.Second)
+	observePeers(d, mac, ip, 40001, []string{"5.5.5.5", "6.6.6.6", "7.7.7.7"}, other)
+	d.Scan(other)
+	if _, _, ports := d.Counts(); ports != 3 {
+		t.Fatalf("第二个端口触发后累计触发端口数应为 3，got %d", ports)
+	}
+}
+
 func TestAlertEndAfterDurationAndReset(t *testing.T) {
 	const mac = "aa:bb:cc:dd:ee:ff"
 	const ip = "192.168.1.100"
@@ -1016,10 +1059,10 @@ func TestObserveConcurrentWithSetFilter(t *testing.T) {
 	wg.Wait()
 
 	// 热替换应即时生效：替换为「全部丢弃」后，新设备不再进入跟踪。
-	devices, _ := d.Counts()
+	devices, _, _ := d.Counts()
 	d.SetFilter(deny)
 	observePeers(d, "11:22:33:44:55:66", "192.168.1.10", 40001, []string{"5.5.5.5"}, base)
-	if got, _ := d.Counts(); got != devices {
+	if got, _, _ := d.Counts(); got != devices {
 		t.Fatalf("替换为丢弃型过滤器后仍跟踪了新设备：before=%d after=%d", devices, got)
 	}
 }

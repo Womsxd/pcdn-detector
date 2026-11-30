@@ -94,7 +94,10 @@ type Detector struct {
 	portEvictions int64 // 因达到端口上限而提前过期的端口条目数
 	portDrops     int64 // 因达到上限且无端口可淘汰而丢弃的新端口报文数
 
-	alerts int
+	alerts int // 累计告警事件数：首次触发 + 持续期内每批新增对端各计一次
+	// triggeredPorts 为累计触发端口数：按「设备 + 端口 + 协议 + 地址族」的告警会话计数，
+	// 每次进入告警（含解封后再次触发）只 +1，持续期内的多次「持续产生PCDN行为」不重复计数。
+	triggeredPorts int
 }
 
 // SetSink 设置告警回调。可在运行时调用（加锁，供 reload 重建 blocker 后换绑）。
@@ -295,17 +298,45 @@ func (t *portsTable[K]) scan(d *Detector, mac netutil.MAC, v6 bool, now time.Tim
 	}
 }
 
-// Counts 返回跟踪设备数与累计告警数（轻量，供 HTTP API /status 使用）。
-func (d *Detector) Counts() (devices, alerts int) {
+// ResetAlert 结束某「设备 + 本地端口 + 协议」当前轮次的告警会话（地址族不参与匹配，
+// 同一端口的 IPv4 / IPv6 会话一并重置），使其可以重新触发。
+// 供手动解封后调用：解封后若该端口仍满足阈值，下一次 Scan 会再次触发并计为一次新的
+// 「累计触发端口数」。对端记录与流量累计不受影响。
+func (d *Detector) ResetAlert(mac netutil.MAC, port uint16, proto uint8) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return len(d.devices), d.alerts
+	dev := d.devices[mac]
+	if dev == nil {
+		return
+	}
+	resetPortAlert(&dev.v4, port, proto)
+	resetPortAlert(&dev.v6, port, proto)
+}
+
+// resetPortAlert 清除某端口条目的告警状态（未处于告警中时什么也不做）。
+func resetPortAlert[K peerKey](t *portsTable[K], port uint16, proto uint8) {
+	ps := t.m[portKey{port: port, proto: proto}]
+	if ps == nil || ps.alertStartNano == 0 {
+		return
+	}
+	ps.alertStartNano = 0
+	ps.reportedCount = 0
+	ps.peers.clearReported()
+}
+
+// Counts 返回跟踪设备数、累计告警事件数与累计触发端口数（轻量，供 HTTP API /status 使用）。
+// 告警事件数统计每次告警输出（首次触发 + 持续期内每批新增对端），同一端口可多次计数；
+// 触发端口数按告警会话计数，同一端口在一轮告警内只计一次。
+func (d *Detector) Counts() (devices, alerts, triggeredPorts int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.devices), d.alerts, d.triggeredPorts
 }
 
 // Summary 输出汇总信息。
 func (d *Detector) Summary() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.logger.Infof("统计：当前跟踪设备 %d 个，累计告警 %d 次；端口上限提前过期 %d 个端口、丢弃 %d 个新端口报文",
-		len(d.devices), d.alerts, d.portEvictions, d.portDrops)
+	d.logger.Infof("统计：当前跟踪设备 %d 个，累计告警 %d 次，累计触发端口 %d 个；端口上限提前过期 %d 个端口、丢弃 %d 个新端口报文",
+		len(d.devices), d.alerts, d.triggeredPorts, d.portEvictions, d.portDrops)
 }

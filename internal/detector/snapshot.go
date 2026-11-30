@@ -22,9 +22,11 @@ type DevicePortKeys struct {
 }
 
 // Overview 是检测器的设备级汇总：顶层计数 + 每个设备的端口键集合。
+// Alerts 为累计告警事件数（同一端口可多次）；TriggeredPorts 为累计触发端口数（同一轮告警只计一次）。
 type Overview struct {
 	TrackedDevices int
 	Alerts         int
+	TriggeredPorts int
 	PortEvictions  int64
 	PortDrops      int64
 	Devices        []DevicePortKeys
@@ -70,6 +72,7 @@ func (d *Detector) Overview() Overview {
 	out := Overview{
 		TrackedDevices: len(d.devices),
 		Alerts:         d.alerts,
+		TriggeredPorts: d.triggeredPorts,
 		PortEvictions:  d.portEvictions,
 		PortDrops:      d.portDrops,
 	}

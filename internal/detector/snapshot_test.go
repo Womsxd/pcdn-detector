@@ -199,7 +199,7 @@ func TestSetFilterHotSwap(t *testing.T) {
 
 	// 初始不过滤：应能记录设备。
 	observePeers(d, "aa:bb:cc:dd:ee:ff", "192.168.1.2", 40000, []string{"1.1.1.1"}, time.Now())
-	if devs, _ := d.Counts(); devs != 1 {
+	if devs, _, _ := d.Counts(); devs != 1 {
 		t.Fatalf("未过滤时应记录 1 个设备，got %d", devs)
 	}
 
@@ -210,7 +210,7 @@ func TestSetFilterHotSwap(t *testing.T) {
 	}
 	d.SetFilter(f)
 	observePeers(d, "aa:bb:cc:dd:ee:ff", "192.168.1.2", 40001, []string{"1.1.1.1"}, time.Now())
-	if devs, _ := d.Counts(); devs != 1 {
+	if devs, _, _ := d.Counts(); devs != 1 {
 		t.Fatalf("白名单内的新端口不应被记录，got %d", devs)
 	}
 }
